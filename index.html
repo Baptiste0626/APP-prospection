@@ -1394,6 +1394,7 @@ const NAV = [
   {r:'parametres', l:'Équipe et paramètres', i:'gear', roles:['gerant']},
   {r:'demo-secretariat', l:'Démo secrétariat IA', i:'msg', roles:ALL},
   {r:'dashboard-cabinet', l:'Dashboard cabinet', i:'shield', roles:ALL},
+  {r:'prospection', l:'Prospection', i:'phone', roles:ALL, badge:() => typeof proDueCount === 'function' ? proDueCount() : 0},
 ];
 const allowed = r => { const n = NAV.find(x => x.r === r); return r === 'patient' || !n || n.roles.includes(role()); };
 
@@ -1451,7 +1452,7 @@ function render(){
   const views = {'':viewDashboard, agenda:viewAgenda, patients:viewPatients, patient:() => viewPatient(arg), secretariat:viewSecretariat,
     demandes:viewDemandes, 'comptes-rendus':viewCR, documents:viewDocuments, rappels:viewRappels, taches:viewTaches,
     modeles:viewModeles, activite:viewActivite, automatisations:viewAutomations, parametres:viewSettings,
-    'demo-secretariat':viewDemoAgent, 'dashboard-cabinet':viewDashboardCabinet};
+    'demo-secretariat':viewDemoAgent, 'dashboard-cabinet':viewDashboardCabinet, prospection:viewProspection};
   $('#view').innerHTML = (views[name] || viewDashboard)();
   if (name === 'taches') bindKanban();
   window.scrollTo(0, 0);
@@ -3202,6 +3203,269 @@ document.addEventListener('change', e => {
 document.addEventListener('submit', e => {
   if (e.target.id === 'cabLoginForm'){ e.preventDefault(); cabLoginSubmit(e.target); }
 });
+</script>
+<script>
+/* ==========================================================================
+   Prospection : fichier des cabinets à démarcher (stockage séparé des données du cabinet)
+   ========================================================================== */
+const PRO_KEY = 'prospection-cabinets-v2';
+const PRO_STATUTS = [
+  {k:'a_appeler', l:'À appeler', c:'gray'},
+  {k:'pas_repondu', l:'Pas de réponse', c:'amber'},
+  {k:'a_rappeler', l:'À rappeler', c:'blue'},
+  {k:'audit', l:'Audit calé', c:'violet'},
+  {k:'essai', l:'Essai en cours', c:'teal'},
+  {k:'client', l:'Client', c:'green'},
+  {k:'perdu', l:'Pas intéressé', c:'red'},
+];
+const PRO_TYPES = ['Cabinet médical', 'Médecin généraliste', 'Maison de santé', 'Centre médical', 'Cabinet paramédical', 'Artisan du bâtiment', 'Agence immobilière'];
+const PRO_LOGICIELS = ['', 'Doctolib', 'Maiia', 'Keldoc', 'Weda', 'Crossway', 'MLM', 'Doctolib + Maiia', 'Serveur vocal', 'Aucun', 'Autre'];
+const PRO_QUICK = [
+  {s:'pas_repondu', l:'Pas de réponse', txt:'Appel : pas de réponse', days:2},
+  {s:'a_rappeler', l:'À rappeler', txt:'Appel : à rappeler', days:3},
+  {s:'audit', l:'Audit calé', txt:'Audit gratuit calé', days:0},
+  {s:'perdu', l:'Pas intéressé', txt:'Pas intéressé', days:90},
+];
+const PRO_SRC = {
+  pj:'https://www.pagesjaunes.fr', doctolib:'https://www.doctolib.fr', msp:'https://www.maisons-et-poles-de-sante.com/maison-de-sante-pluriprofessionnelle/provence-alpes-cote-d-azur/alpes-maritimes/',
+  garde:'https://118-418.medecinsdegarde.fr/medecin/06-Nice.html', bottinMenton:'https://www.bottin.fr/annuaire/medecin-generaliste-a-menton-06083.htm',
+};
+const PRO_NOTE_MSP = 'Maison de santé : plusieurs professionnels libéraux, souvent un secrétariat partagé. Demander le coordinateur.';
+
+// 30 cabinets relevés dans des annuaires publics (novembre 2026). Coordonnées à vérifier avant l’appel.
+const PRO_SEED = [
+  ['Cabinet médical et paramédical de Nice Nord','Cabinet médical','93 avenue Cyrille Besset','06100','Nice',0,'04 93 84 99 63','','', 'Ouvert jusqu’à 20 h selon une fiche ancienne.','https://www.pagesjaunes.fr/pros/07603567'],
+  ['Cabinet médical du Phoenix','Cabinet médical','282 avenue de la Californie','06200','Nice',0,'04 93 21 24 25','Doctolib','5', '5 généralistes, RDV Doctolib du lundi au vendredi. Cabinet créé et géré par BTOUBIB : le décideur est peut-être BTOUBIB.','https://btoubib.com/cabinet-medical-du-phoenix-medecin-generaliste-nice-ouest-californie-ferber/'],
+  ['Cabinet des docteurs Lecoq et Groboz','Cabinet médical','341 chemin de la Ginestière','06200','Nice',0,'04 93 52 90 86','Doctolib + Maiia','2', '2 médecins, au-dessus d’une pharmacie. RDV en ligne.','https://www.doctolib.fr/cabinet-medical/nice/cabinet-de-medecins-generalistes'],
+  ['C7 Santé','Cabinet médical','39 rue Lamartine','06000','Nice',0,'04 93 01 28 89','','', 'Ouvert le dimanche selon PagesJaunes.','https://www.pagesjaunes.fr/pros/56432535'],
+  ['Cabinet de médecine générale Europole','Cabinet médical','Avenue Jean Médecin','06000','Nice',0,'','Doctolib','3', 'Plusieurs généralistes (Dr Rizea, Dr Grigoriu, Dr Lybaert…). Accepte de nouveaux patients. Téléphone à trouver.','https://www.doctolib.fr/cabinet-medical/nice/cabinet-de-medecine-generale-europole'],
+  ['Dr Hervé Jolly','Médecin généraliste','38 boulevard Gorbella','06100','Nice',0,'04 93 44 07 71','','1', '',PRO_SRC.garde],
+  ['Dr Michel Harquet','Médecin généraliste','1 rue Désirée Clary','06000','Nice',0,'04 93 80 07 75','','1', '',PRO_SRC.garde],
+  ['Maison de santé Nice Les Moulins','Maison de santé','','06200','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé Iris Azur','Maison de santé','','06000','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé Saint-Roch','Maison de santé','','06300','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé Magnan Madeleine','Maison de santé','','06200','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé de l’Ariane','Maison de santé','','06300','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé Nice Centre Est','Maison de santé','','06300','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé Azur Nice Nord Las Planas','Maison de santé','','06100','Nice',0,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'nice/'],
+  ['Maison de santé de l’Olivier','Maison de santé','','06340','La Trinité',8,'','','', PRO_NOTE_MSP,PRO_SRC.msp],
+  ['Maison de santé du Square','Maison de santé','','06700','Saint-Laurent-du-Var',10,'','','', PRO_NOTE_MSP,PRO_SRC.msp],
+  ['Cabinet du Dr Marine Burger','Médecin généraliste','105 avenue des Alpes','06800','Cagnes-sur-Mer',14,'04 22 13 52 54','Serveur vocal','1', 'A déjà un serveur vocal pour les RDV : insister sur les urgences, les messages et le 24 h/24.','https://www.docteur-burger.fr/'],
+  ['Dr Laure Lobies','Médecin généraliste','Boulevard Kennedy','06800','Cagnes-sur-Mer',14,'04 93 22 88 44','','1', '','https://www.pagesjaunes.fr/pros/56070029'],
+  ['Cabinet des docteurs Albergel et Amouyal','Cabinet médical','37 avenue de Cannes','06160','Antibes',24,'04 93 61 28 83','Doctolib','2', '','https://www.doctolib.fr/cabinet-medical/antibes/cabinet-du-dr-albergel-amouyal'],
+  ['Sano Centre médical','Centre médical','44 avenue Robert Soleau','06600','Antibes',23,'04 83 65 19 73','','', 'Centre médical : vérifier qu’il reste sous 10 salariés.','https://www.centresano.com/'],
+  ['Centre médical 84 rue d’Antibes','Centre médical','84 rue d’Antibes','06400','Cannes',33,'04 92 98 60 60','Doctolib','', '','https://www.doctolib.fr/cabinet-medical/cannes/centre-medical-84-rue-d-antibes'],
+  ['Maison de santé du Plan de Grasse','Maison de santé','','06130','Grasse',40,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'grasse/'],
+  ['Maison de santé Centifolia Pays de Grasse','Maison de santé','','06130','Grasse',40,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'grasse/'],
+  ['Maison de santé Les Collines','Maison de santé','','06130','Grasse',40,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'grasse/'],
+  ['Maison de santé Marie Curie','Maison de santé','','06130','Grasse',40,'','','', PRO_NOTE_MSP,PRO_SRC.msp+'grasse/'],
+  ['Dr Mickael Boyadjian','Médecin généraliste','67 avenue Paul Doumer','06190','Roquebrune-Cap-Martin',25,'04 93 78 08 97','','1', '','https://www.menton-riviera-merveilles.fr/offres/dr-boyadjian-mickael-roquebrune-cap-martin-fr-3157578/'],
+  ['Cabinet du Dr Victor Guiot','Médecin généraliste','27 avenue Jean Monnet','06190','Roquebrune-Cap-Martin',25,'04 93 28 43 95','','1', 'Médecine générale et échographie.','https://docteurguiot.com/'],
+  ['Maison de santé du Littoral','Maison de santé','2 rue Antoine Péglion','06500','Menton',31,'04 92 07 28 60','Doctolib','', 'Plusieurs généralistes (Dr Taquet, Dr de Hauteclocque…). Secrétariat sur place, sites à Roquebrune.','https://www.doctolib.fr/maison-de-sante/menton/maison-de-sante-du-littoral-msp'],
+  ['Dr Franck Dalfin','Médecin généraliste','9 avenue Carnot','06500','Menton',31,'04 93 35 71 91','','1', '',PRO_SRC.bottinMenton],
+  ['Dr Riccardo Li Vigni','Médecin généraliste','15 rue de la République','06500','Menton',31,'04 93 35 77 35','','1', '',PRO_SRC.bottinMenton],
+];
+
+const pro = {list:[], q:'', statut:'', ville:'', sort:'relance', loaded:false};
+
+function proNew(extra={}){
+  return Object.assign({id:uid(), nom:'', type:'Cabinet médical', adresse:'', cp:'', ville:'', distance:'', tel:'', web:'', praticiens:'', logiciel:'',
+    decideur:'', appelsSem:'', rdvMois:'', valeur:30, objection:'', statut:'a_appeler', relance:'', notes:'', source:'', verifie:false,
+    historique:[], createdAt:new Date().toISOString()}, extra);
+}
+function proSeed(){
+  return PRO_SEED.map(([nom, type, adresse, cp, ville, distance, tel, logiciel, praticiens, notes, source]) =>
+    proNew({nom, type, adresse, cp, ville, distance, tel, logiciel, praticiens, notes, source}));
+}
+function proLoad(){
+  if (pro.loaded) return;
+  pro.loaded = true;
+  try {
+    const raw = localStorage.getItem(PRO_KEY);
+    if (raw){ pro.list = (JSON.parse(raw).list || []).map(p => proNew(p)); return; }
+  } catch (e) { console.warn('Prospection : lecture impossible', e); }
+  pro.list = proSeed(); proSave();
+}
+function proSave(){
+  try { localStorage.setItem(PRO_KEY, JSON.stringify({version:2, list:pro.list})); setSaveState('Enregistré'); }
+  catch (e) { setSaveState('Non enregistré'); }
+}
+function proDueCount(){ proLoad(); const t = todayStr(); return pro.list.filter(p => proActive(p) && p.relance && p.relance <= t).length; }
+const proFind = id => pro.list.find(p => p.id === id);
+const proPill = p => pill(lab(PRO_STATUTS, p.statut), col(PRO_STATUTS, p.statut));
+const proActive = p => !['client','perdu'].includes(p.statut);
+function proPerte(p){
+  const v = +p.valeur || 0, r = +p.rdvMois || 0, a = +p.appelsSem || 0;
+  if (!r && !a) return null;
+  return Math.round(r * v + a * 4.33 * 0.25 * v);
+}
+function proDist(p){ return p.distance === '' || p.distance == null ? '' : +p.distance === 0 ? '' : `≈ ${p.distance} km`; }
+function proRelanceTag(p){
+  if (!p.relance || !proActive(p)) return '<span class="faint">—</span>';
+  const t = todayStr();
+  return `<span class="tag ${p.relance < t ? 'late' : p.relance === t ? 'today' : ''}">${p.relance < t ? 'En retard · ' : ''}${relDay(p.relance)}</span>`;
+}
+function proWeekContacts(){
+  const ws = ymd(startOfWeek());
+  return pro.list.filter(p => p.historique.some(h => h.date.slice(0, 10) >= ws)).length;
+}
+function proFiltered(){
+  const q = norm(pro.q);
+  const list = pro.list.filter(p => (!pro.statut || p.statut === pro.statut) && (!pro.ville || p.ville === pro.ville)
+    && (!q || norm([p.nom, p.ville, p.adresse, p.tel, p.type, p.notes].join(' ')).includes(q)));
+  const order = k => PRO_STATUTS.findIndex(s => s.k === k);
+  const by = {
+    relance: (a, b) => (proActive(b) - proActive(a)) || ((a.relance || '9999') .localeCompare(b.relance || '9999')) || order(a.statut) - order(b.statut) || (+a.distance || 0) - (+b.distance || 0),
+    nom: (a, b) => a.nom.localeCompare(b.nom, 'fr'),
+    distance: (a, b) => (+a.distance || 0) - (+b.distance || 0) || a.nom.localeCompare(b.nom, 'fr'),
+    statut: (a, b) => order(a.statut) - order(b.statut) || a.nom.localeCompare(b.nom, 'fr'),
+  };
+  return list.sort(by[pro.sort] || by.relance);
+}
+
+function viewProspection(){
+  proLoad();
+  const t = todayStr(), L = pro.list;
+  const dues = L.filter(p => proActive(p) && p.relance && p.relance <= t).length;
+  const week = proWeekContacts();
+  const audits = L.filter(p => p.statut === 'audit').length;
+  const clients = L.filter(p => ['essai','client'].includes(p.statut)).length;
+  const villes = [...new Set(L.map(p => p.ville).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
+  return `<div class="page wide">
+    <div class="page-head">
+      <div><h1>Prospection</h1><p>Secrétariat IA pour cabinet · ${plural(L.length, 'cabinet')} autour de Nice · coordonnées issues d’annuaires publics, à vérifier avant l’appel.</p></div>
+      <div class="btn-row">
+        <a class="btn" href="offre.html" target="_blank" rel="noopener">${icon('file')} Page de l’offre</a>
+        <button class="btn" data-pro="export">${icon('copy')} Exporter en CSV</button>
+        <button class="btn primary" data-pro="new">${icon('plus')} Ajouter un cabinet</button>
+      </div>
+    </div>
+    <div class="grid g-kpi" style="margin-bottom:16px">
+      ${kpi('Contactés cette semaine', `${week}<small> / 3</small>`, week >= 3 ? 'Objectif de la semaine atteint' : `Objectif : 3 cabinets appelés ou visités`, week / 3 * 100)}
+      ${kpi('Relances à faire', dues, dues ? 'Aujourd’hui ou en retard' : 'Rien en retard')}
+      ${kpi('À appeler', L.filter(p => p.statut === 'a_appeler').length, 'Jamais contactés')}
+      ${kpi('Audits calés', audits, 'Rendez-vous de 20 min obtenus')}
+      ${kpi('Essais et clients', clients, `${L.filter(p => p.statut === 'perdu').length} pas intéressés`)}
+    </div>
+    <div class="toolbar">
+      <div class="search">${icon('search')}<input class="input" id="proQ" placeholder="Rechercher un cabinet, une ville, un numéro…" value="${esc(pro.q)}" aria-label="Rechercher"></div>
+      <select class="input" data-profilter="statut" aria-label="Statut">${opts(PRO_STATUTS, pro.statut, 'Tous les statuts')}</select>
+      <select class="input" data-profilter="ville" aria-label="Ville">${opts(villes, pro.ville, 'Toutes les villes')}</select>
+      <select class="input" data-profilter="sort" aria-label="Trier">${opts([{k:'relance', l:'Tri : prochaine action'}, {k:'distance', l:'Tri : distance'}, {k:'statut', l:'Tri : statut'}, {k:'nom', l:'Tri : nom'}], pro.sort)}</select>
+    </div>
+    <div id="proTable">${proTable()}</div>
+  </div>`;
+}
+function proTable(){
+  const list = proFiltered();
+  return `<div class="table-wrap"><table>
+    <thead><tr><th>Cabinet</th><th>Ville</th><th>Téléphone</th><th>Logiciel</th><th>Statut</th><th>Prochaine action</th></tr></thead>
+    <tbody>${list.map(p => `<tr data-pro="open" data-id="${p.id}" style="cursor:pointer">
+      <td><div class="cab-name">${esc(p.nom)}</div><div class="cab-sub">${esc(p.type)}${p.praticiens ? ` · ${esc(p.praticiens)} praticien${+p.praticiens > 1 ? 's' : ''}` : ''}</div></td>
+      <td>${esc(p.ville)}<div class="cab-sub">${esc(proDist(p))}</div></td>
+      <td class="num" style="white-space:nowrap">${p.tel ? esc(p.tel) : '<span class="faint">à trouver</span>'}</td>
+      <td class="small muted">${esc(p.logiciel) || '<span class="faint">—</span>'}</td>
+      <td>${proPill(p)}</td>
+      <td>${proRelanceTag(p)}</td></tr>`).join('') || `<tr><td colspan="6"><div class="empty">Aucun cabinet ne correspond à ces filtres.</div></td></tr>`}
+    </tbody></table></div>
+    <div class="small faint" style="margin-top:10px">${plural(list.length, 'résultat')}</div>`;
+}
+
+function proForm(p, isNew){
+  const perte = proPerte(p);
+  const hist = [...p.historique].reverse();
+  openModal(`<form id="proForm">
+    <div class="modal-head"><div><h2>${isNew ? 'Nouveau cabinet' : esc(p.nom)}</h2>${!isNew ? `<p>${esc([p.adresse, [p.cp, p.ville].filter(Boolean).join(' ')].filter(Boolean).join(', '))}${p.tel ? ` · <strong class="num" style="user-select:all">${esc(p.tel)}</strong>` : ''}</p>` : ''}</div>
+      <button type="button" class="btn ghost icon" data-act="closeModal" aria-label="Fermer">${icon('x')}</button></div>
+    <div class="modal-body" style="display:grid;gap:16px">
+      ${!isNew ? `<div><div class="label" style="margin-bottom:6px">Résultat de l’appel ou de la visite</div>
+        <div class="btn-row" style="flex-wrap:wrap">${PRO_QUICK.map((q, i) => `<button type="button" class="btn sm" data-pro="quick" data-id="${p.id}" data-i="${i}">${esc(q.l)}</button>`).join('')}</div></div>` : ''}
+      <div class="form-grid">
+        <div class="field full"><label for="pr_nom">Nom du cabinet *</label><input class="input" id="pr_nom" required value="${esc(p.nom)}"></div>
+        <div class="field"><label for="pr_type">Type</label><select class="input" id="pr_type">${opts(PRO_TYPES, p.type)}</select></div>
+        <div class="field"><label for="pr_statut">Statut</label><select class="input" id="pr_statut">${opts(PRO_STATUTS, p.statut)}</select></div>
+        <div class="field full"><label for="pr_adr">Adresse</label><input class="input" id="pr_adr" value="${esc(p.adresse)}"></div>
+        <div class="field"><label for="pr_cp">Code postal</label><input class="input" id="pr_cp" value="${esc(p.cp)}"></div>
+        <div class="field"><label for="pr_ville">Ville</label><input class="input" id="pr_ville" value="${esc(p.ville)}"></div>
+        <div class="field"><label for="pr_tel">Téléphone</label><input class="input" id="pr_tel" value="${esc(p.tel)}"></div>
+        <div class="field"><label for="pr_dist">Distance depuis Nice (km)</label><input class="input" id="pr_dist" type="number" min="0" value="${esc(p.distance)}"></div>
+        <div class="field"><label for="pr_prat">Nombre de praticiens</label><input class="input" id="pr_prat" type="number" min="0" value="${esc(p.praticiens)}"></div>
+        <div class="field"><label for="pr_log">Logiciel d’agenda</label><select class="input" id="pr_log">${opts(PRO_LOGICIELS.includes(p.logiciel) ? PRO_LOGICIELS : [...PRO_LOGICIELS, p.logiciel], p.logiciel)}</select></div>
+        <div class="field full"><label for="pr_dec">Qui décide</label><input class="input" id="pr_dec" placeholder="Ex. Dr Martin, médecin titulaire" value="${esc(p.decideur)}"></div>
+        <div class="field"><label for="pr_app">Appels manqués par semaine</label><input class="input" id="pr_app" type="number" min="0" value="${esc(p.appelsSem)}"></div>
+        <div class="field"><label for="pr_rdv">RDV non honorés par mois</label><input class="input" id="pr_rdv" type="number" min="0" value="${esc(p.rdvMois)}"></div>
+        <div class="field"><label for="pr_val">Valeur moyenne d’un RDV (€)</label><input class="input" id="pr_val" type="number" min="0" value="${esc(p.valeur)}"></div>
+        <div class="field"><label>Perte estimée</label><div class="input num" id="pr_perte" style="display:flex;align-items:center;background:var(--surface-2)">${perte != null ? `${fmtNum(perte)} € / mois` : '—'}</div></div>
+        <div class="field"><label for="pr_obj">Objection principale</label><input class="input" id="pr_obj" value="${esc(p.objection)}"></div>
+        <div class="field"><label for="pr_rel">Prochaine action le</label><input class="input" id="pr_rel" type="date" value="${esc(p.relance)}"></div>
+        <div class="field full"><label for="pr_notes">Notes</label><textarea class="input" id="pr_notes" rows="3">${esc(p.notes)}</textarea></div>
+        <div class="field full"><label for="pr_web">Site, fiche Doctolib ou source</label><input class="input" id="pr_web" value="${esc(p.web || p.source)}"></div>
+        <label class="full small" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="pr_ver" ${p.verifie ? 'checked' : ''}> Coordonnées vérifiées</label>
+      </div>
+      ${!isNew ? `<div><div class="label" style="margin-bottom:6px">Historique</div>${hist.length ? `<div class="list">${hist.map(h => `<div class="small" style="display:flex;gap:10px;padding:4px 0"><span class="faint num" style="white-space:nowrap">${fmtDate(h.date.slice(0, 10))}</span><span>${esc(h.txt)}</span></div>`).join('')}</div>` : '<div class="small faint">Aucun contact pour l’instant.</div>'}</div>` : ''}
+    </div>
+    <div class="modal-foot">${!isNew ? `<button type="button" class="btn ghost danger" data-pro="del" data-id="${p.id}" style="margin-right:auto">Supprimer</button>` : ''}
+      <button type="button" class="btn" data-act="closeModal">Annuler</button><button type="submit" class="btn primary">${isNew ? 'Ajouter' : 'Enregistrer'}</button></div>
+  </form>`, 'lg');
+  const recalc = () => { const v = proPerte({valeur:$('#pr_val').value, rdvMois:$('#pr_rdv').value, appelsSem:$('#pr_app').value}); $('#pr_perte').textContent = v != null ? `${fmtNum(v)} € / mois` : '—'; };
+  ['#pr_val', '#pr_rdv', '#pr_app'].forEach(s => $(s).addEventListener('input', recalc));
+  if (isNew) $('#pr_nom').focus();
+  $('#proForm').onsubmit = e => { e.preventDefault(); proCollect(p); if (isNew) pro.list.push(p); proSave(); closeModal(); toast(isNew ? 'Cabinet ajouté' : 'Fiche enregistrée'); proRefresh(); };
+}
+function proCollect(p){
+  const before = p.statut;
+  const web = $('#pr_web').value.trim();
+  Object.assign(p, {nom:$('#pr_nom').value.trim(), type:$('#pr_type').value, statut:$('#pr_statut').value, adresse:$('#pr_adr').value.trim(), cp:$('#pr_cp').value.trim(),
+    ville:$('#pr_ville').value.trim(), tel:$('#pr_tel').value.trim(), distance:$('#pr_dist').value, praticiens:$('#pr_prat').value, logiciel:$('#pr_log').value,
+    decideur:$('#pr_dec').value.trim(), appelsSem:$('#pr_app').value, rdvMois:$('#pr_rdv').value, valeur:$('#pr_val').value, objection:$('#pr_obj').value.trim(),
+    relance:$('#pr_rel').value, notes:$('#pr_notes').value.trim(), verifie:$('#pr_ver').checked});
+  if (web !== (p.source || '')) p.web = web;
+  if (before !== p.statut) p.historique.push({date:new Date().toISOString(), txt:`Statut : ${lab(PRO_STATUTS, p.statut)}`});
+}
+function proRefresh(){ if (route().name === 'prospection') render(); }
+function proQuick(p, q){
+  if ($('#proForm')) proCollect(p);
+  p.statut = q.s;
+  p.historique.push({date:new Date().toISOString(), txt:q.txt});
+  p.relance = q.days ? ymd(addDays(new Date(), q.days)) : p.relance;
+  proSave(); toast(`${p.nom} : ${q.l.toLowerCase()}`); render(); proForm(p, false);
+}
+function proExport(){
+  const cols = [['nom','Nom'],['type','Type'],['adresse','Adresse'],['cp','Code postal'],['ville','Ville'],['distance','Distance (km)'],['tel','Téléphone'],['praticiens','Praticiens'],
+    ['logiciel','Logiciel'],['decideur','Décideur'],['appelsSem','Appels manqués / sem.'],['rdvMois','RDV non honorés / mois'],['valeur','Valeur RDV'],['objection','Objection'],
+    ['statut','Statut'],['relance','Prochaine action'],['notes','Notes'],['source','Source']];
+  const cell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = [cols.map(c => cell(c[1])).join(';'), ...pro.list.map(p => cols.map(([k]) => cell(k === 'statut' ? lab(PRO_STATUTS, p.statut) : p[k])).join(';'))];
+  const blob = new Blob(['﻿' + rows.join('\r\n')], {type:'text/csv;charset=utf-8'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `prospection-${todayStr()}.csv`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('Export CSV téléchargé');
+}
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-pro]');
+  if (!el) return;
+  const a = el.dataset.pro;
+  if (a !== 'open') e.preventDefault();
+  if (a === 'open'){ const p = proFind(el.dataset.id); if (p) proForm(p, false); }
+  else if (a === 'new') proForm(proNew(), true);
+  else if (a === 'export') proExport();
+  else if (a === 'quick'){ const p = proFind(el.dataset.id); if (p) proQuick(p, PRO_QUICK[+el.dataset.i]); }
+  else if (a === 'del'){
+    const p = proFind(el.dataset.id);
+    confirmBox('Supprimer ce cabinet ?', `${p.nom} et son historique seront retirés de la prospection.`, 'Supprimer', () => {
+      pro.list = pro.list.filter(x => x.id !== p.id); proSave(); toast('Cabinet supprimé'); proRefresh();
+    });
+  }
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'proQ'){ pro.q = e.target.value; $('#proTable').innerHTML = proTable(); }
+});
+document.addEventListener('change', e => {
+  const k = e.target.dataset && e.target.dataset.profilter;
+  if (k){ pro[k] = e.target.value; $('#proTable').innerHTML = proTable(); }
+});
+window.addEventListener('storage', e => { if (e.key === PRO_KEY){ pro.loaded = false; proLoad(); proRefresh(); } });
 </script>
 <script>
 /* ==========================================================================
